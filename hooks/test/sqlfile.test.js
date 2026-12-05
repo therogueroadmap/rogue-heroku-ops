@@ -1,0 +1,124 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { analyzeSqlText, inspectSqlFile, WRITE_WORDS, ALLOWED_META } = require('../lib/sqlfile');
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlfile-test-'));
+test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+const w = (name, content) => {
+  const p = path.join(dir, name);
+  fs.writeFileSync(p, content);
+  return p;
+};
+
+test('exports the constant lists', () => {
+  assert.deepEqual(WRITE_WORDS, ['COMMIT', 'DELETE', 'UPDATE', 'INSERT', 'DROP', 'TRUNCATE', 'ALTER', 'CREATE', 'GRANT', 'REVOKE', 'MERGE', 'DO', 'CALL']);
+  assert.deepEqual(ALLOWED_META, ['set', 'unset', 'echo', 'qecho', 'timing', 'pset', 'x', 'if', 'elif', 'else', 'endif']);
+});
+
+test('analyze: comments and literals are ignored', () => {
+  const r = analyzeSqlText("-- COMMIT\n/* DELETE /* x */ y */ SELECT 'DROP TABLE a', \"UPDATE\", $t$ INSERT $t$;");
+  assert.deepEqual(r.writes, []);
+  assert.equal(r.commits, false);
+});
+
+test('analyze: write words found in order without duplicates', () => {
+  const r = analyzeSqlText('BEGIN; update a set x=1; INSERT INTO b VALUES (1); delete from c; update d set y=2; ROLLBACK;');
+  assert.deepEqual(r.writes, ['UPDATE', 'INSERT', 'DELETE']);
+  assert.equal(r.endsInRollback, true);
+  assert.equal(r.commits, false);
+});
+
+test('analyze: COMMIT in the middle', () => {
+  const r = analyzeSqlText('BEGIN; DELETE FROM a; COMMIT; BEGIN; SELECT 1; ROLLBACK;');
+  assert.equal(r.commits, true);
+  assert.equal(r.endsInRollback, true);
+});
+
+test('analyze: ends in COMMIT', () => {
+  const r = analyzeSqlText('BEGIN; UPDATE a SET x=1;\nCOMMIT;\n-- fin\n');
+  assert.equal(r.endsInRollback, false);
+  assert.equal(r.commits, true);
+});
+
+test('analyze: END and ABORT', () => {
+  assert.equal(analyzeSqlText('BEGIN; SELECT 1; END;').commits, true);
+  assert.equal(analyzeSqlText('BEGIN; SELECT 1; ABORT;').endsInRollback, true);
+  assert.equal(analyzeSqlText('SELECT CASE WHEN true THEN 1 END; ROLLBACK;').commits, false);
+});
+
+test('analyze: trailing meta-command lines are ignored for the last statement', () => {
+  assert.equal(analyzeSqlText('BEGIN; SELECT 1; ROLLBACK;\n\\echo done\n').endsInRollback, true);
+});
+
+test('analyze: allowed meta-commands pass', () => {
+  const r = analyzeSqlText("\\set a 'x'\n\\echo :a\n\\if :{?a}\n\\endif\nSELECT :'a';");
+  assert.deepEqual(r.forbiddenMeta, []);
+});
+
+test('analyze: forbidden meta-commands', () => {
+  for (const t of ['\\! ls', '\\i other.sql', '\\o out.txt', "\\copy t to 'f'", 'SELECT 1 \\g', '\\echo a \\! x', '\\set a `date`', '\\\\']) {
+    assert.ok(analyzeSqlText(t).forbiddenMeta.length >= 1, t);
+  }
+  assert.deepEqual(analyzeSqlText('\\! ls\n\\! pwd\n\\i x').forbiddenMeta, ['\\!', '\\i']);
+});
+
+test('analyze: backslash inside a quoted literal is not a meta-command', () => {
+  assert.deepEqual(analyzeSqlText("SELECT 'a\\!b', E'c\\'d';").forbiddenMeta, []);
+});
+
+test('analyze: CRLF and BOM', () => {
+  const lf = "\\set a 'x'\nBEGIN;\nDELETE FROM t;\nROLLBACK;\n";
+  const crlf = '﻿' + lf.replace(/\n/g, '\r\n');
+  assert.deepEqual(analyzeSqlText(crlf), analyzeSqlText(lf));
+  assert.equal(analyzeSqlText(crlf).endsInRollback, true);
+});
+
+test('inspect: ok for a plain .sql', () => {
+  const p = w('plain.sql', 'BEGIN; SELECT 1; ROLLBACK;');
+  const r = inspectSqlFile(p);
+  assert.equal(r.ok, true);
+  assert.equal(r.real, fs.realpathSync(p));
+  assert.equal(r.size, 26);
+  assert.match(r.sha12, /^[0-9a-f]{12}$/);
+  assert.equal(r.analysis.endsInRollback, true);
+});
+
+test('inspect: a.SQL is accepted', () => {
+  assert.equal(inspectSqlFile(w('a.SQL', 'SELECT 1;')).ok, true);
+});
+
+test('inspect: rejects', () => {
+  const rej = (v, re) => {
+    const r = inspectSqlFile(v);
+    assert.equal(r.ok, false, String(v));
+    assert.match(r.reason, re, String(v));
+  };
+  rej(undefined, /absolute/);
+  rej('', /absolute/);
+  rej(['x.sql'], /absolute/);
+  rej('rel/a.sql', /absolute/);
+  if (process.platform === 'win32') rej('\\\\srv\\share\\a.sql', /UNC/);
+  rej(path.join(dir, 'a\nb.sql'), /control characters/);
+  rej(w('a.txt', 'SELECT 1;'), /\.sql/);
+  rej(path.join(dir, 'missing.sql'), /exist/);
+  fs.mkdirSync(path.join(dir, 'x.sql'));
+  rej(path.join(dir, 'x.sql'), /regular file/);
+  rej(w('empty.sql', ''), /empty/);
+  rej(w('big.sql', Buffer.alloc(262144 + 1, 0x20)), /too large/);
+  assert.equal(inspectSqlFile(w('max.sql', Buffer.alloc(262144, 0x20))).ok, true);
+  rej(w('bad.sql', Buffer.from([0xff, 0xfe])), /UTF-8/);
+  rej(w('prod.env.sql', 'SELECT 1;'), /credential/);
+});
+
+test('inspect: symlink to a credential file is rejected', (t) => {
+  const target = w('.env', 'X=1');
+  const link = path.join(dir, 'ok.sql');
+  try { fs.symlinkSync(target, link); } catch { t.skip('symlink not permitted'); return; }
+  const r = inspectSqlFile(link);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /credential/);
+});

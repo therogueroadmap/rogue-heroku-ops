@@ -1,0 +1,131 @@
+'use strict';
+// Static inspection of a psql script file (pg_psql_file): lexical analysis of the SQL text and safety checks on the path.
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { isCredentialPath } = require('./policy');
+
+const WRITE_WORDS = ['COMMIT', 'DELETE', 'UPDATE', 'INSERT', 'DROP', 'TRUNCATE', 'ALTER', 'CREATE', 'GRANT', 'REVOKE', 'MERGE', 'DO', 'CALL'];
+const ALLOWED_META = ['set', 'unset', 'echo', 'qecho', 'timing', 'pset', 'x', 'if', 'elif', 'else', 'endif'];
+const MAX_BYTES = 262144;
+
+const isIdent = (c) => c !== undefined && /[A-Za-z0-9_$\x80-￿]/.test(c);
+
+/** Scans the text once; returns the SQL with comments/literals/meta-commands blanked, and the forbidden meta-commands. */
+function scan(text) {
+  const src = text.replace(/^﻿/, '').replace(/\r\n?/g, '\n');
+  const n = src.length;
+  let sql = '';
+  const forbidden = [];
+  const forbid = (m) => { if (!forbidden.includes(m)) forbidden.push(m); };
+  let i = 0;
+  let inMeta = false; // inside the argument list of a meta-command (until end of line)
+
+  // Skips a quoted run starting at the opening quote; returns the index after the closing quote.
+  const skipQuoted = (start, q, backslashEscapes) => {
+    let j = start + 1;
+    while (j < n) {
+      if (backslashEscapes && src[j] === '\\') { j += 2; continue; }
+      if (src[j] === q) {
+        if (src[j + 1] === q) { j += 2; continue; }
+        return j + 1;
+      }
+      j++;
+    }
+    return n;
+  };
+
+  while (i < n) {
+    const c = src[i];
+    if (c === '\n') { inMeta = false; sql += c; i++; continue; }
+    if (c === '\\') {
+      let name = '';
+      if ('!\\?'.includes(src[i + 1] || ' ')) name = src[i + 1];
+      else { const m = /^[A-Za-z]+/.exec(src.slice(i + 1)); name = m ? m[0] : (src[i + 1] || ''); }
+      if (!ALLOWED_META.includes(name)) forbid('\\' + name);
+      i += 1 + name.length;
+      inMeta = true;
+      sql += ' ';
+      continue;
+    }
+    if (inMeta) {
+      if (c === "'") { i = skipQuoted(i, "'", false); continue; }
+      if (c === '`') forbid('`');
+      i++;
+      continue;
+    }
+    if (c === '-' && src[i + 1] === '-') {
+      while (i < n && src[i] !== '\n') i++;
+      sql += ' ';
+      continue;
+    }
+    if (c === '/' && src[i + 1] === '*') {
+      let depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        if (src[i] === '/' && src[i + 1] === '*') { depth++; i += 2; }
+        else if (src[i] === '*' && src[i + 1] === '/') { depth--; i += 2; }
+        else i++;
+      }
+      sql += ' ';
+      continue;
+    }
+    if (c === "'") {
+      const escape = (src[i - 1] === 'E' || src[i - 1] === 'e') && !isIdent(src[i - 2]);
+      i = skipQuoted(i, "'", escape);
+      sql += ' ';
+      continue;
+    }
+    if (c === '"') { i = skipQuoted(i, '"', false); sql += ' '; continue; }
+    if (c === '$' && !isIdent(src[i - 1])) {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(src.slice(i));
+      if (m) {
+        const end = src.indexOf(m[0], i + m[0].length);
+        i = end === -1 ? n : end + m[0].length;
+        sql += ' ';
+        continue;
+      }
+    }
+    sql += c;
+    i++;
+  }
+  return { sql, forbidden };
+}
+
+function analyzeSqlText(text) {
+  const { sql, forbidden } = scan(String(text));
+  const writes = [];
+  for (const m of sql.matchAll(/[A-Za-z_]+/g)) {
+    const word = m[0].toUpperCase();
+    if (WRITE_WORDS.includes(word) && !writes.includes(word)) writes.push(word);
+  }
+  const statements = sql.split(';').map((s) => s.trim()).filter(Boolean);
+  const first = (s) => ((/^[A-Za-z_]+/.exec(s) || [''])[0]).toUpperCase();
+  const commits = statements.some((s) => ['COMMIT', 'END'].includes(first(s)));
+  const last = statements.length ? first(statements[statements.length - 1]) : '';
+  return { writes, commits, endsInRollback: last === 'ROLLBACK' || last === 'ABORT', forbiddenMeta: forbidden };
+}
+
+function inspectSqlFile(file) {
+  try {
+    if (typeof file !== 'string' || file === '' || !path.isAbsolute(file)) return { ok: false, reason: 'file must be an absolute path' };
+    if (file.startsWith('\\\\') || file.startsWith('//')) return { ok: false, reason: 'UNC paths are not allowed' };
+    if (/[\x00-\x1f\x7f]/.test(file)) return { ok: false, reason: 'path contains control characters' };
+    if (path.extname(file).toLowerCase() !== '.sql') return { ok: false, reason: 'file must have a .sql extension' };
+    let real;
+    try { real = fs.realpathSync(file); } catch { return { ok: false, reason: 'file does not exist' }; }
+    if (!fs.statSync(real).isFile()) return { ok: false, reason: 'path is not a regular file' };
+    if (isCredentialPath(path.basename(real)) || isCredentialPath(path.basename(file))) return { ok: false, reason: 'file looks like a credential file' };
+    const bytes = fs.readFileSync(real);
+    if (bytes.length === 0) return { ok: false, reason: 'file is empty' };
+    if (bytes.length > MAX_BYTES) return { ok: false, reason: 'file is too large (max 256 KB)' };
+    let text;
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return { ok: false, reason: 'file is not valid UTF-8' }; }
+    const sha12 = crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 12);
+    return { ok: true, real, size: bytes.length, sha12, analysis: analyzeSqlText(text) };
+  } catch {
+    return { ok: false, reason: 'file could not be inspected' };
+  }
+}
+
+module.exports = { WRITE_WORDS, ALLOWED_META, analyzeSqlText, inspectSqlFile };
