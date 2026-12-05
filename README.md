@@ -2,7 +2,7 @@
 
 A Claude Code plugin that gives you a Heroku operator agent behind a safety guard: deploy GO/NO-GO checks, incident triage and routine reviews of your apps. It never deploys, rolls back or restores.
 
-**Version:** 0.2.1 | **Status:** In progress | **Live-tested:** Windows (see [Tested platforms](#tested-platforms))
+**Version:** 0.3.0 | **Status:** In progress | **Live-tested:** Windows (see [Tested platforms](#tested-platforms))
 
 ## What it does
 
@@ -140,7 +140,8 @@ What the guard enforces:
 - Only the agent `rogue-heroku-ops:heroku-ops` can use the plugin tools. The main session cannot; it is told to delegate.
 - Without a valid config, every plugin tool is denied and the message points to `/rogue-heroku-ops:setup`.
 - Tool allowlist, and `app` must be one of the apps in the config.
-- SQL must be a single read-only statement and is always rewritten to run in a `READ ONLY` transaction. `pg_psql` accepts no `file` or `credential` arguments.
+- `pg_psql` with `command`: the SQL must be a single read-only statement and is always rewritten to run in a `READ ONLY` transaction.
+- `pg_psql` with `file` (absolute path to an existing `.sql` file, up to 256 KB, valid UTF-8, with no `psql` metacommands outside a short allowlist) requires a permission prompt on every run. The prompt shows the path, the app, the sha256 and the write statements found, with a prominent warning if the script contains `COMMIT` or writes without ending in `ROLLBACK`. `file` cannot be combined with `command`, and `credential` is forbidden.
 - The agent reads only inside the project directory and the `repoPath` of the configured apps (absolute paths for the repository). `Grep` on a directory needs a simple glob such as `**/*.sql`. It never reads credential files (`.env*`, `*.pem`, `*.key` and similar) and never reads `.git` internals (`.git/config` can hold a token in the remote URL); use the git tools for history.
 - The git tools (`git_show` with `path`, `git_diff` and `git_log` with `paths`) reject credential paths with the same rule. `git_show` without `path` (the full diff of a commit) and `git_diff` with a directory in `paths` can still show changes to those files.
 - The hook fails closed: if it errors, crashes or cannot parse its input, the call is denied. It runs `node` directly, with no shell, and sets `onFailure: "block"`, so the call is also blocked if the hook cannot start, exits with an unexpected code or reaches its 30-second timeout, on every platform (including Windows without Git Bash).
@@ -150,6 +151,8 @@ Limits:
 - The guard does not cover other MCP servers for Heroku that you have configured. The agent does not list them in its tools, but the plugin does not restrict them in your main session.
 - As a second barrier, add the `permissions.deny` block that `/rogue-heroku-ops:setup` shows to your **user** `settings.json`. It blocks dangerous CLI commands (`heroku config*`, `heroku auth:token*`, `heroku rollback*`, `heroku pg:backups:restore*`, `heroku run*` and others) even if the guard is bypassed.
 - The Heroku token is never written to disk, logs, tool output or the audit trail.
+- The guard does not filter the rows a `file` script returns: whether personal data appears depends on the script.
+- Between approval and execution the file could change. The guard passes the resolved path to the MCP and records the sha256 in the audit trail so you can compare it.
 
 ## Audit
 
