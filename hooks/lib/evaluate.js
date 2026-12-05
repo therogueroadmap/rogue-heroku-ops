@@ -10,6 +10,7 @@ const {
 } = require('./policy.js');
 const { readRoots } = require('../../lib/config.js');
 const { validateReadOnlySql, wrapReadOnly, unwrapReadOnly } = require('./sql.js');
+const { inspectSqlFile } = require('./sqlfile.js');
 
 // Cap on any `command` input.
 const MAX_COMMAND = 4000;
@@ -32,10 +33,34 @@ const isSet = (v) => v !== undefined && v !== null;
 
 // SQL criteria: printable ASCII only (no typographic quotes, CR/LF) and no backtick, "$" or "%"
 // (cmd.exe expands %VAR%). Valid SQL is always wrapped in a READ ONLY transaction.
-function evaluateMcpPsql(input) {
-  if (isSet(input.file) || isSet(input.credential)) {
-    return deny('pg_psql with "file" or "credential" is not allowed; only a read-only "command".');
+// "file" never gets "allow": the person approves each script, shown with an analysis of its content.
+function evaluatePsqlFile(input, config) {
+  const r = inspectSqlFile(input.file);
+  if (!r.ok) return deny(`psql file rule: ${r.reason}`);
+  const { real, size, sha12, analysis } = r;
+  if (analysis.forbiddenMeta.length > 0) {
+    return deny(`psql file rule: forbidden psql meta-commands: ${analysis.forbiddenMeta.join(', ')}.`);
   }
+  const what = `Run SQL file on ${input.app}: ${real} (${size} bytes, sha256 ${sha12}). Statements found: ${
+    analysis.writes.length > 0 ? analysis.writes.join(', ') : 'none'}.`;
+  if (config.n1Mode === 'deny') {
+    return deny(`pg_psql with "file" must be run by the person, not the agent. Run: heroku pg:psql -a ${input.app} --file ${real}. ${what}`);
+  }
+  const persists = analysis.commits || (analysis.writes.length > 0 && !analysis.endsInRollback);
+  const warning = persists
+    ? `WARNING - WRITES TO THE DATABASE: the script ${analysis.commits ? 'contains COMMIT' : 'does not end in ROLLBACK'}. Approve only if you want those changes to persist. `
+    : '';
+  return { decision: 'ask', level: 'N1', reason: warning + what, updatedInput: { ...input, file: real } };
+}
+
+function evaluateMcpPsql(input, config) {
+  if (isSet(input.file)) {
+    if (isSet(input.command) || isSet(input.credential)) {
+      return deny('pg_psql: "file" cannot be combined with "command" or "credential".');
+    }
+    return evaluatePsqlFile(input, config);
+  }
+  if (isSet(input.credential)) return deny('pg_psql with "credential" is not allowed.');
   const sql = input.command;
   if (typeof sql !== 'string' || sql === '') return deny('pg_psql: "command" is missing or empty.');
   if (!/^[\x20-\x7E]+$/.test(sql)) {
@@ -73,7 +98,7 @@ function evaluateMcp(toolName, input, config) {
       reason: mode === 'ask' ? what : `${tool} must be run by the person, not the agent. ${what}`,
     };
   }
-  if (server === 'official' && tool === 'pg_psql') return evaluateMcpPsql(input);
+  if (server === 'official' && tool === 'pg_psql') return evaluateMcpPsql(input, config);
   return allowN0(`Read-only query (${tool}).`);
 }
 

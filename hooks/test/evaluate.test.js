@@ -294,11 +294,6 @@ test('pg_psql: already wrapped SQL passes without rewrite', () => {
   assert.equal(d.updatedInput, undefined);
 });
 
-test('pg_psql: file or credential -> deny', () => {
-  assert.equal(ev(T('pg_psql'), { app: APP, command: 'SELECT 1', file: 'x.sql' }).decision, 'deny');
-  assert.equal(ev(T('pg_psql'), { app: APP, command: 'SELECT 1', credential: 'ro' }).decision, 'deny');
-});
-
 test('pg_psql: missing, non-string or empty command -> deny', () => {
   assert.equal(ev(T('pg_psql'), { app: APP }).decision, 'deny');
   assert.equal(ev(T('pg_psql'), { app: APP, command: 5 }).decision, 'deny');
@@ -502,4 +497,105 @@ test('pg_outliers with truncate from the plugin agent -> deny with the "app" onl
   const d = ev(T('pg_outliers'), { app: APP, truncate: true });
   assert.equal(d.decision, 'deny');
   assert.ok(d.reason.includes('"app" only'), d.reason);
+});
+
+// pg_psql with "file": always ask (never allow), with analysis of the script.
+const sqlDir = path.join(os.tmpdir(), 'rho-eval-sqlfile');
+fs.mkdirSync(sqlDir, { recursive: true });
+const sqlf = (name, content) => {
+  const p = path.join(sqlDir, name);
+  fs.writeFileSync(p, content);
+  return p;
+};
+const psqlFile = (file, over = {}, cfg = okCfg) => ev(T('pg_psql'), { app: APP, file, ...over }, cfg);
+
+test('pg_psql file plain SELECT -> ask N1, never allow, updatedInput.file is the resolved path', () => {
+  const f = sqlf('plain.sql', 'SELECT 1;\n');
+  const d = psqlFile(f);
+  assert.equal(d.decision, 'ask');
+  assert.equal(d.level, 'N1');
+  assert.ok(d.reason.includes('Statements found: none'));
+  assert.ok(d.reason.includes(APP));
+  assert.ok(!d.reason.includes('WARNING'));
+  assert.equal(d.updatedInput.file, fs.realpathSync(f));
+});
+
+test('pg_psql file ending in ROLLBACK with writes -> ask without WARNING but lists writes', () => {
+  const d = psqlFile(sqlf('rb.sql', 'BEGIN; UPDATE a SET x=1; ROLLBACK;\n'));
+  assert.equal(d.decision, 'ask');
+  assert.ok(!d.reason.includes('WARNING'));
+  assert.ok(d.reason.includes('UPDATE'));
+});
+
+test('pg_psql file ending in COMMIT -> ask with WARNING and COMMIT', () => {
+  const d = psqlFile(sqlf('commit.sql', 'BEGIN; UPDATE a SET x=1; COMMIT;\n'));
+  assert.equal(d.decision, 'ask');
+  assert.ok(d.reason.startsWith('WARNING - WRITES TO THE DATABASE'));
+  assert.ok(d.reason.includes('contains COMMIT'));
+});
+
+test('pg_psql file COMMIT in the middle, ROLLBACK at the end -> WARNING', () => {
+  const d = psqlFile(sqlf('mid.sql', 'BEGIN; UPDATE a SET x=1; COMMIT; BEGIN; SELECT 1; ROLLBACK;\n'));
+  assert.equal(d.decision, 'ask');
+  assert.ok(d.reason.startsWith('WARNING - WRITES TO THE DATABASE'));
+});
+
+test('pg_psql file with writes and no ROLLBACK -> WARNING does not end in ROLLBACK', () => {
+  const d = psqlFile(sqlf('nr.sql', 'UPDATE a SET x=1;\n'));
+  assert.equal(d.decision, 'ask');
+  assert.ok(d.reason.startsWith('WARNING - WRITES TO THE DATABASE'));
+  assert.ok(d.reason.includes('does not end in ROLLBACK'));
+});
+
+test('pg_psql file + command / file + credential / credential alone -> deny', () => {
+  const f = sqlf('c.sql', 'SELECT 1;\n');
+  const both = 'pg_psql: "file" cannot be combined with "command" or "credential".';
+  assert.equal(psqlFile(f, { command: 'SELECT 1' }).reason, both);
+  assert.equal(psqlFile(f, { credential: 'ro' }).reason, both);
+  const d = ev(T('pg_psql'), { app: APP, command: 'SELECT 1', credential: 'ro' });
+  assert.equal(d.decision, 'deny');
+  assert.equal(d.reason, 'pg_psql with "credential" is not allowed.');
+});
+
+test('pg_psql file with forbidden meta-command -> deny', () => {
+  const d = psqlFile(sqlf('meta.sql', 'SELECT 1;\n\\! ls\n'));
+  assert.equal(d.decision, 'deny');
+  assert.ok(d.reason.startsWith('psql file rule: forbidden psql meta-commands:'));
+});
+
+test('pg_psql file bad path (relative, missing, .txt, .env.sql) -> deny', () => {
+  const txt = sqlf('a.txt', 'SELECT 1;');
+  const envsql = sqlf('.env.sql', 'SELECT 1;');
+  for (const f of ['rel.sql', path.join(sqlDir, 'missing.sql'), txt, envsql]) {
+    const d = psqlFile(f);
+    assert.equal(d.decision, 'deny', f);
+    assert.ok(d.reason.startsWith('psql file rule: '), f);
+  }
+});
+
+test('pg_psql file with n1Mode deny -> deny with "must be run by the person"', () => {
+  const f = sqlf('n1.sql', 'SELECT 1;\n');
+  const d = psqlFile(f, {}, mkCfg({ n1Mode: 'deny' }));
+  assert.equal(d.decision, 'deny');
+  assert.ok(d.reason.includes('must be run by the person'));
+  assert.ok(d.reason.includes(`heroku pg:psql -a ${APP} --file ${fs.realpathSync(f)}`));
+});
+
+test('pg_psql file for an unconfigured app -> deny', () => {
+  const f = sqlf('u.sql', 'SELECT 1;\n');
+  assert.equal(ev(T('pg_psql'), { app: 'other-app', file: f }).decision, 'deny');
+});
+
+test('pg_psql command path unchanged', () => {
+  const d = ev(T('pg_psql'), { app: APP, command: 'SELECT 1' });
+  assert.equal(d.decision, 'allow');
+  assert.ok(d.updatedInput.command.includes('READ ONLY'));
+});
+
+test('pg_psql: no combination with file ever returns allow', () => {
+  const f = sqlf('never.sql', 'SELECT 1;\n');
+  for (const over of [{}, { command: 'SELECT 1' }, { credential: 'ro' }, { database: 'DATABASE' }]) {
+    assert.notEqual(psqlFile(f, over).decision, 'allow', JSON.stringify(over));
+  }
+  assert.notEqual(psqlFile(f, {}, mkCfg({ n1Mode: 'deny' })).decision, 'allow');
 });
