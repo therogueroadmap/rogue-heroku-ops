@@ -122,3 +122,37 @@ test('inspect: symlink to a credential file is rejected', (t) => {
   assert.equal(r.ok, false);
   assert.match(r.reason, /credential/);
 });
+
+test('analyze: dollar-quote after a digit is forbidden', () => {
+  assert.notDeepEqual(analyzeSqlText("SELECT 1$$ ' $$\n\\! id\n; SELECT '").forbiddenMeta, []);
+});
+
+test('analyze: NUL byte is forbidden', () => {
+  assert.ok(analyzeSqlText("SELECT 1 \0'\n\\! id\n'").forbiddenMeta.length >= 1);
+});
+
+test('inspect: rejects mixed-separator UNC', (t) => {
+  if (process.platform !== 'win32') { t.skip('win32 only'); return; }
+  const r = inspectSqlFile('/\\srv\\share\\a.sql');
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /UNC/);
+});
+
+test('inspect: rejects a file containing NUL bytes', () => {
+  const r = inspectSqlFile(w('nul.sql', Buffer.from('SELECT 1;\0\n')));
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /NUL/);
+});
+
+test('analyze: unterminated quote in meta-command line does not swallow the next line', () => {
+  assert.ok(analyzeSqlText("\\echo 'x\n\\! id\n").forbiddenMeta.includes('\\!'));
+  assert.ok(analyzeSqlText("\\echo 'x\n\\! id\n'\n").forbiddenMeta.includes('\\!'));
+});
+
+test('analyze: unterminated literal at EOF is forbidden', () => {
+  for (const t of ["SELECT 'abc", 'SELECT "abc', 'SELECT 1 /* abc', 'SELECT $a$ abc']) {
+    assert.ok(analyzeSqlText(t).forbiddenMeta.includes('<unterminated>'), t);
+  }
+  assert.deepEqual(analyzeSqlText('SELECT 1;').forbiddenMeta, []);
+  assert.deepEqual(analyzeSqlText("SELECT 'a'").forbiddenMeta, []);
+});

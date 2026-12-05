@@ -22,9 +22,12 @@ function scan(text) {
   let inMeta = false; // inside the argument list of a meta-command (until end of line)
 
   // Skips a quoted run starting at the opening quote; returns the index after the closing quote.
-  const skipQuoted = (start, q, backslashEscapes) => {
+  // With stopAtNewline (meta-command arguments) an unterminated quote ends at the end of the line.
+  // Reaching EOF without a closing quote fails closed.
+  const skipQuoted = (start, q, backslashEscapes, stopAtNewline = false) => {
     let j = start + 1;
     while (j < n) {
+      if (stopAtNewline && src[j] === '\n') return j;
       if (backslashEscapes && src[j] === '\\') { j += 2; continue; }
       if (src[j] === q) {
         if (src[j + 1] === q) { j += 2; continue; }
@@ -32,6 +35,7 @@ function scan(text) {
       }
       j++;
     }
+    forbid('<unterminated>');
     return n;
   };
 
@@ -49,7 +53,7 @@ function scan(text) {
       continue;
     }
     if (inMeta) {
-      if (c === "'") { i = skipQuoted(i, "'", false); continue; }
+      if (c === "'") { i = skipQuoted(i, "'", false, true); continue; }
       if (c === '`') forbid('`');
       i++;
       continue;
@@ -67,6 +71,7 @@ function scan(text) {
         else if (src[i] === '*' && src[i + 1] === '/') { depth--; i += 2; }
         else i++;
       }
+      if (depth > 0) forbid('<unterminated>');
       sql += ' ';
       continue;
     }
@@ -77,10 +82,13 @@ function scan(text) {
       continue;
     }
     if (c === '"') { i = skipQuoted(i, '"', false); sql += ' '; continue; }
-    if (c === '$' && !isIdent(src[i - 1])) {
+    if (c === '$' && (!isIdent(src[i - 1]) || /[0-9]/.test(src[i - 1]))) {
       const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(src.slice(i));
       if (m) {
+        // psql opens a dollar-quote after a digit; any ambiguity with the tokenizer is denied.
+        if (isIdent(src[i - 1])) forbid('$');
         const end = src.indexOf(m[0], i + m[0].length);
+        if (end === -1) forbid('<unterminated>');
         i = end === -1 ? n : end + m[0].length;
         sql += ' ';
         continue;
@@ -94,6 +102,7 @@ function scan(text) {
 
 function analyzeSqlText(text) {
   const { sql, forbidden } = scan(String(text));
+  if (String(text).includes('\0') && !forbidden.includes('\\0')) forbidden.push('\\0');
   const writes = [];
   for (const m of sql.matchAll(/[A-Za-z_]+/g)) {
     const word = m[0].toUpperCase();
@@ -109,16 +118,20 @@ function analyzeSqlText(text) {
 function inspectSqlFile(file) {
   try {
     if (typeof file !== 'string' || file === '' || !path.isAbsolute(file)) return { ok: false, reason: 'file must be an absolute path' };
-    if (file.startsWith('\\\\') || file.startsWith('//')) return { ok: false, reason: 'UNC paths are not allowed' };
+    if (/^[\\/]{2}/.test(file)) return { ok: false, reason: 'UNC paths are not allowed' };
     if (/[\x00-\x1f\x7f]/.test(file)) return { ok: false, reason: 'path contains control characters' };
     if (path.extname(file).toLowerCase() !== '.sql') return { ok: false, reason: 'file must have a .sql extension' };
     let real;
     try { real = fs.realpathSync(file); } catch { return { ok: false, reason: 'file does not exist' }; }
-    if (!fs.statSync(real).isFile()) return { ok: false, reason: 'path is not a regular file' };
+    const st = fs.statSync(real);
+    if (!st.isFile()) return { ok: false, reason: 'path is not a regular file' };
     if (isCredentialPath(path.basename(real)) || isCredentialPath(path.basename(file))) return { ok: false, reason: 'file looks like a credential file' };
+    if (st.size === 0) return { ok: false, reason: 'file is empty' };
+    if (st.size > MAX_BYTES) return { ok: false, reason: 'file is too large (max 256 KB)' };
     const bytes = fs.readFileSync(real);
     if (bytes.length === 0) return { ok: false, reason: 'file is empty' };
     if (bytes.length > MAX_BYTES) return { ok: false, reason: 'file is too large (max 256 KB)' };
+    if (bytes.includes(0)) return { ok: false, reason: 'file contains NUL bytes' };
     let text;
     try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return { ok: false, reason: 'file is not valid UTF-8' }; }
     const sha12 = crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 12);
