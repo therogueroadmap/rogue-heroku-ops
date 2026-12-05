@@ -193,6 +193,43 @@ test('analyze: writes outside a transaction are autocommitted (I1)', () => {
   assert.equal(analyzeSqlText('SELECT 1; ROLLBACK;').writesOutsideTx, false);
 });
 
+test('analyze: double quotes in a meta-command argument do not hide a backslash command (N1)', () => {
+  const echo = String.raw`\echo "'" \! id #'` + '\nSELECT 1;';
+  assert.ok(analyzeSqlText(echo).forbiddenMeta.includes('\\!'), JSON.stringify(analyzeSqlText(echo).forbiddenMeta));
+  const set = String.raw`\set v "'" \! touch /tmp/pwn #'` + '\nSELECT 1;';
+  assert.ok(analyzeSqlText(set).forbiddenMeta.includes('\\!'), JSON.stringify(analyzeSqlText(set).forbiddenMeta));
+  const reopened = analyzeSqlText(String.raw`\echo "a\"b" \! x` + '\nSELECT 1;').forbiddenMeta;
+  assert.ok(reopened.includes('\\!') || reopened.includes('<unterminated>'), JSON.stringify(reopened));
+});
+
+test('analyze: double-quoted meta-command arguments stay clean (N1)', () => {
+  assert.deepEqual(analyzeSqlText(String.raw`\echo "a b"` + '\nSELECT 1;').forbiddenMeta, []);
+  assert.deepEqual(analyzeSqlText(String.raw`\set a "x y"` + '\nSELECT 1;').forbiddenMeta, []);
+});
+
+test('analyze: conditional blocks around BEGIN count as autocommit (N2)', () => {
+  const t = String.raw`\if false` + '\nBEGIN;\n' + String.raw`\endif` + '\nDELETE FROM users;\nROLLBACK;\n';
+  assert.equal(analyzeSqlText(t).writesOutsideTx, true);
+  const e = String.raw`\if true` + '\nSELECT 1;\n' + String.raw`\else` + '\nSELECT 2;\n' + String.raw`\endif` + '\nBEGIN; DELETE FROM users; ROLLBACK;\n';
+  assert.equal(analyzeSqlText(e).writesOutsideTx, true);
+  assert.equal(analyzeSqlText(String.raw`\if true` + '\n' + String.raw`\endif` + '\nSELECT 1;\n').writesOutsideTx, false);
+});
+
+test('analyze: a malformed BEGIN does not open a transaction (N2)', () => {
+  assert.equal(analyzeSqlText('BEGIN garbage; DELETE FROM users; ROLLBACK;').writesOutsideTx, true);
+  for (const b of ['BEGIN', 'begin', 'BEGIN TRANSACTION', 'BEGIN WORK', 'START TRANSACTION ISOLATION LEVEL SERIALIZABLE', 'BEGIN READ ONLY',
+    'BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE', 'START  TRANSACTION\n  READ ONLY  NOT DEFERRABLE']) {
+    assert.equal(analyzeSqlText(`${b}; DELETE FROM users; ROLLBACK;`).writesOutsideTx, false, b);
+  }
+  // Must not backtrack exponentially (a [A-Z ]+ isolation level would hang here).
+  const slow = 'BEGIN' + ' ISOLATION LEVEL READ ONLY'.repeat(40) + ' 1; DELETE FROM users; ROLLBACK;';
+  assert.equal(analyzeSqlText(slow).writesOutsideTx, true);
+});
+
+test('analyze: PREPARE TRANSACTION ends the transaction (N2)', () => {
+  assert.equal(analyzeSqlText("BEGIN; DELETE FROM a; PREPARE TRANSACTION 'x'; DELETE FROM b; ROLLBACK;").writesOutsideTx, true);
+});
+
 test('analyze: COPY and other write words (I2)', () => {
   assert.deepEqual(analyzeSqlText('COPY t FROM STDIN;\n1\tx\n').writes, ['COPY']);
   for (const word of ['REFRESH', 'VACUUM', 'REINDEX', 'CLUSTER', 'LOCK', 'COMMENT']) {

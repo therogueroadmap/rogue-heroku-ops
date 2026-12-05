@@ -21,6 +21,7 @@ function scan(text) {
   const forbid = (m) => { if (!forbidden.includes(m)) forbidden.push(m); };
   let i = 0;
   let inMeta = false; // inside the argument list of a meta-command (until end of line)
+  let conditional = false; // saw \if, \elif or \else: psql may skip any statement
 
   // Skips a quoted run starting at the opening quote; returns the index after the closing quote.
   // With stopAtNewline (meta-command arguments) an unterminated quote ends at the end of the line and fails closed.
@@ -48,13 +49,16 @@ function scan(text) {
       if ('!\\?'.includes(src[i + 1] || ' ')) name = src[i + 1];
       else { const m = /^[A-Za-z]+/.exec(src.slice(i + 1)); name = m ? m[0] : (src[i + 1] || ''); }
       if (!ALLOWED_META.includes(name)) forbid('\\' + name);
+      if (['if', 'elif', 'else'].includes(name)) conditional = true;
       i += 1 + name.length;
       inMeta = true;
       sql += ' ';
       continue;
     }
     if (inMeta) {
-      // psql meta-command arguments: inside '...' a backslash quotes the next character.
+      // psql meta-command arguments: "..." is a span where ' is literal ("" reopens a span).
+      if (c === '"') { i = skipQuoted(i, '"', false, true); continue; }
+      // Inside '...' a backslash quotes the next character.
       if (c === "'") { i = skipQuoted(i, "'", true, true); continue; }
       if (c === '`') forbid('`');
       i++;
@@ -106,11 +110,15 @@ function scan(text) {
     sql += c;
     i++;
   }
-  return { sql, forbidden };
+  return { sql, forbidden, conditional };
 }
 
+// Only these forms open a transaction; any other BEGIN/START is treated as autocommit (fail closed).
+// Isolation levels are listed explicitly (instead of [A-Z ]+) so the repetition cannot backtrack exponentially.
+const TX_OPEN = /^(BEGIN(\s+(WORK|TRANSACTION))?|START\s+TRANSACTION)(\s+(ISOLATION\s+LEVEL\s+(SERIALIZABLE|REPEATABLE\s+READ|READ\s+COMMITTED|READ\s+UNCOMMITTED)|READ\s+(ONLY|WRITE)|(NOT\s+)?DEFERRABLE)\s*,?)*$/i;
+
 function analyzeSqlText(text) {
-  const { sql, forbidden } = scan(String(text));
+  const { sql, forbidden, conditional } = scan(String(text));
   if (String(text).includes('\0') && !forbidden.includes('\\0')) forbidden.push('\\0');
   const writes = [];
   for (const m of sql.matchAll(/[A-Za-z_]+/g)) {
@@ -127,10 +135,12 @@ function analyzeSqlText(text) {
   let writesOutsideTx = false;
   for (const s of statements) {
     const fw = first(s);
-    if (fw === 'BEGIN' || fw === 'START') inTx = true;
-    else if (TX_WORDS.includes(fw)) inTx = false;
+    if (fw === 'BEGIN' || fw === 'START') inTx = TX_OPEN.test(s.replace(/\s+/g, ' '));
+    else if (TX_WORDS.includes(fw) || /^PREPARE\s+TRANSACTION\b/i.test(s)) inTx = false;
     else if (!inTx && (s.match(/[A-Za-z_]+/g) || []).some((x) => WRITE_WORDS.includes(x.toUpperCase()))) writesOutsideTx = true;
   }
+  // Under \if/\elif/\else psql may skip a BEGIN, so any write may be autocommitted.
+  if (conditional && writes.length > 0) writesOutsideTx = true;
   return { writes, commits, endsInRollback: last === 'ROLLBACK' || last === 'ABORT', writesOutsideTx, forbiddenMeta: forbidden };
 }
 
