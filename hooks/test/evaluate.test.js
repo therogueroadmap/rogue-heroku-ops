@@ -541,7 +541,7 @@ test('pg_psql file COMMIT in the middle, ROLLBACK at the end -> WARNING', () => 
 });
 
 test('pg_psql file with writes and no ROLLBACK -> WARNING does not end in ROLLBACK', () => {
-  const d = psqlFile(sqlf('nr.sql', 'UPDATE a SET x=1;\n'));
+  const d = psqlFile(sqlf('nr.sql', 'BEGIN; UPDATE a SET x=1;\n'));
   assert.equal(d.decision, 'ask');
   assert.ok(d.reason.startsWith('WARNING - WRITES TO THE DATABASE'));
   assert.ok(d.reason.includes('does not end in ROLLBACK'));
@@ -598,4 +598,16 @@ test('pg_psql: no combination with file ever returns allow', () => {
     assert.notEqual(psqlFile(f, over).decision, 'allow', JSON.stringify(over));
   }
   assert.notEqual(psqlFile(f, {}, mkCfg({ n1Mode: 'deny' })).decision, 'allow');
+});
+
+test('pg_psql file with a write outside a transaction and ROLLBACK at the end -> WARNING autocommit', () => {
+  const d = psqlFile(sqlf('auto.sql', 'DELETE FROM users; ROLLBACK;\n'));
+  assert.equal(d.decision, 'ask');
+  assert.ok(d.reason.startsWith('WARNING - WRITES TO THE DATABASE: the script runs writes outside a transaction (autocommit).'));
+});
+
+test('pg_psql file with the write inside BEGIN ... ROLLBACK -> no WARNING', () => {
+  const d = psqlFile(sqlf('intx.sql', 'BEGIN; DELETE FROM users; ROLLBACK;\n'));
+  assert.equal(d.decision, 'ask');
+  assert.ok(!d.reason.includes('WARNING'));
 });

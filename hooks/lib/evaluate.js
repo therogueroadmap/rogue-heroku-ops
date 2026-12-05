@@ -46,9 +46,11 @@ function evaluatePsqlFile(input, config) {
   if (config.n1Mode === 'deny') {
     return deny(`pg_psql with "file" must be run by the person, not the agent. Run: heroku pg:psql -a ${input.app} --file ${real}. ${what}`);
   }
-  const persists = analysis.commits || (analysis.writes.length > 0 && !analysis.endsInRollback);
+  const persists = analysis.commits || analysis.writesOutsideTx || (analysis.writes.length > 0 && !analysis.endsInRollback);
+  const clause = analysis.commits ? 'contains COMMIT'
+    : analysis.writesOutsideTx ? 'runs writes outside a transaction (autocommit)' : 'does not end in ROLLBACK';
   const warning = persists
-    ? `WARNING - WRITES TO THE DATABASE: the script ${analysis.commits ? 'contains COMMIT' : 'does not end in ROLLBACK'}. Approve only if you want those changes to persist. `
+    ? `WARNING - WRITES TO THE DATABASE: the script ${clause}. Approve only if you want those changes to persist. `
     : '';
   return { decision: 'ask', level: 'N1', reason: warning + what, updatedInput: { ...input, file: real } };
 }

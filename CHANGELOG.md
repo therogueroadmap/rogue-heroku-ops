@@ -15,7 +15,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `file` must be an absolute path to an existing regular `.sql` file, resolved with `realpath`, not a credential path, up to 256 KB and valid UTF-8.
 - `file` combined with `command` or `credential` is denied.
 - Only a short allowlist of `psql` metacommands is accepted (`\set`, `\unset`, `\echo`, `\qecho`, `\timing`, `\pset`, `\x`, `\if`, `\elif`, `\else`, `\endif`); others such as `\!`, `\i`, `\o`, `\w` and `\copy` are denied.
-- A script that contains `COMMIT`, or writes without ending in `ROLLBACK`, gets a prominent warning in the prompt. With `n1Mode: deny` the call is denied.
+- A script that contains `COMMIT`, or writes without ending in `ROLLBACK`, gets a prominent warning in the prompt.
+- With `n1Mode: deny` every `pg_psql` call with `file` is denied, whatever the script contains: the person runs it.
 - The audit records the path, sha256 and write flags, never the script content.
 
 ### Changed

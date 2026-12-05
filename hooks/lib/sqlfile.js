@@ -5,7 +5,8 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { isCredentialPath } = require('./policy');
 
-const WRITE_WORDS = ['COMMIT', 'DELETE', 'UPDATE', 'INSERT', 'DROP', 'TRUNCATE', 'ALTER', 'CREATE', 'GRANT', 'REVOKE', 'MERGE', 'DO', 'CALL'];
+const WRITE_WORDS = ['COMMIT', 'DELETE', 'UPDATE', 'INSERT', 'DROP', 'TRUNCATE', 'ALTER', 'CREATE', 'GRANT', 'REVOKE', 'MERGE', 'DO', 'CALL', 'COPY', 'REFRESH', 'VACUUM', 'REINDEX', 'CLUSTER', 'LOCK', 'COMMENT'];
+const TX_WORDS = ['BEGIN', 'START', 'COMMIT', 'END', 'ROLLBACK', 'ABORT'];
 const ALLOWED_META = ['set', 'unset', 'echo', 'qecho', 'timing', 'pset', 'x', 'if', 'elif', 'else', 'endif'];
 const MAX_BYTES = 262144;
 
@@ -22,13 +23,13 @@ function scan(text) {
   let inMeta = false; // inside the argument list of a meta-command (until end of line)
 
   // Skips a quoted run starting at the opening quote; returns the index after the closing quote.
-  // With stopAtNewline (meta-command arguments) an unterminated quote ends at the end of the line.
+  // With stopAtNewline (meta-command arguments) an unterminated quote ends at the end of the line and fails closed.
   // Reaching EOF without a closing quote fails closed.
   const skipQuoted = (start, q, backslashEscapes, stopAtNewline = false) => {
     let j = start + 1;
     while (j < n) {
-      if (stopAtNewline && src[j] === '\n') return j;
-      if (backslashEscapes && src[j] === '\\') { j += 2; continue; }
+      if (stopAtNewline && src[j] === '\n') { forbid('<unterminated>'); return j; }
+      if (backslashEscapes && src[j] === '\\') { j += stopAtNewline && src[j + 1] === '\n' ? 1 : 2; continue; }
       if (src[j] === q) {
         if (src[j + 1] === q) { j += 2; continue; }
         return j + 1;
@@ -53,7 +54,8 @@ function scan(text) {
       continue;
     }
     if (inMeta) {
-      if (c === "'") { i = skipQuoted(i, "'", false, true); continue; }
+      // psql meta-command arguments: inside '...' a backslash quotes the next character.
+      if (c === "'") { i = skipQuoted(i, "'", true, true); continue; }
       if (c === '`') forbid('`');
       i++;
       continue;
@@ -94,6 +96,13 @@ function scan(text) {
         continue;
       }
     }
+    // psql interpolates a bare :name in SQL; :'name', :"name" and :{?name} are allowed, :: is a cast.
+    // Array slices such as a[1:n] are denied too (accepted false positive).
+    if (c === ':') {
+      if (src[i + 1] === ':') { sql += '::'; i += 2; continue; }
+      const m = /^[A-Za-z0-9_\x80-￿]+/.exec(src.slice(i + 1));
+      if (m) { forbid(':' + m[0]); i += 1 + m[0].length; sql += ' '; continue; }
+    }
     sql += c;
     i++;
   }
@@ -112,7 +121,17 @@ function analyzeSqlText(text) {
   const first = (s) => ((/^[A-Za-z_]+/.exec(s) || [''])[0]).toUpperCase();
   const commits = statements.some((s) => ['COMMIT', 'END'].includes(first(s)));
   const last = statements.length ? first(statements[statements.length - 1]) : '';
-  return { writes, commits, endsInRollback: last === 'ROLLBACK' || last === 'ABORT', forbiddenMeta: forbidden };
+  // A write outside BEGIN/START ... COMMIT/END/ROLLBACK/ABORT is autocommitted by psql.
+  // Any write word in the statement counts (not only the first word): WITH ... DELETE, EXPLAIN ANALYZE DELETE.
+  let inTx = false;
+  let writesOutsideTx = false;
+  for (const s of statements) {
+    const fw = first(s);
+    if (fw === 'BEGIN' || fw === 'START') inTx = true;
+    else if (TX_WORDS.includes(fw)) inTx = false;
+    else if (!inTx && (s.match(/[A-Za-z_]+/g) || []).some((x) => WRITE_WORDS.includes(x.toUpperCase()))) writesOutsideTx = true;
+  }
+  return { writes, commits, endsInRollback: last === 'ROLLBACK' || last === 'ABORT', writesOutsideTx, forbiddenMeta: forbidden };
 }
 
 function inspectSqlFile(file) {
@@ -123,6 +142,7 @@ function inspectSqlFile(file) {
     if (path.extname(file).toLowerCase() !== '.sql') return { ok: false, reason: 'file must have a .sql extension' };
     let real;
     try { real = fs.realpathSync(file); } catch { return { ok: false, reason: 'file does not exist' }; }
+    if (/^[\\/]{2}/.test(real)) return { ok: false, reason: 'UNC paths are not allowed (resolved path)' };
     const st = fs.statSync(real);
     if (!st.isFile()) return { ok: false, reason: 'path is not a regular file' };
     if (isCredentialPath(path.basename(real)) || isCredentialPath(path.basename(file))) return { ok: false, reason: 'file looks like a credential file' };

@@ -15,7 +15,7 @@ const w = (name, content) => {
 };
 
 test('exports the constant lists', () => {
-  assert.deepEqual(WRITE_WORDS, ['COMMIT', 'DELETE', 'UPDATE', 'INSERT', 'DROP', 'TRUNCATE', 'ALTER', 'CREATE', 'GRANT', 'REVOKE', 'MERGE', 'DO', 'CALL']);
+  assert.deepEqual(WRITE_WORDS, ['COMMIT', 'DELETE', 'UPDATE', 'INSERT', 'DROP', 'TRUNCATE', 'ALTER', 'CREATE', 'GRANT', 'REVOKE', 'MERGE', 'DO', 'CALL', 'COPY', 'REFRESH', 'VACUUM', 'REINDEX', 'CLUSTER', 'LOCK', 'COMMENT']);
   assert.deepEqual(ALLOWED_META, ['set', 'unset', 'echo', 'qecho', 'timing', 'pset', 'x', 'if', 'elif', 'else', 'endif']);
 });
 
@@ -155,4 +155,55 @@ test('analyze: unterminated literal at EOF is forbidden', () => {
   }
   assert.deepEqual(analyzeSqlText('SELECT 1;').forbiddenMeta, []);
   assert.deepEqual(analyzeSqlText("SELECT 'a'").forbiddenMeta, []);
+});
+
+test('analyze: backslash escapes the quote inside a meta-command argument (C1)', () => {
+  const r = analyzeSqlText(String.raw`\echo '\'' \! id` + '\nSELECT 1;');
+  assert.ok(r.forbiddenMeta.includes('\\!') || r.forbiddenMeta.includes('<unterminated>'), JSON.stringify(r.forbiddenMeta));
+});
+
+test('analyze: unterminated quote in a meta-command line is forbidden (C1)', () => {
+  assert.ok(analyzeSqlText(String.raw`\echo 'x` + '\nSELECT 1;').forbiddenMeta.includes('<unterminated>'));
+  assert.ok(analyzeSqlText("\\echo 'x\\\nSELECT 1;").forbiddenMeta.includes('<unterminated>'));
+  assert.deepEqual(analyzeSqlText(String.raw`\set a 'it''s'` + '\n' + String.raw`\echo 'a\'b'` + '\nSELECT 1;').forbiddenMeta, []);
+});
+
+test('analyze: bare psql variable interpolation in SQL is forbidden (C2)', () => {
+  assert.ok(analyzeSqlText(String.raw`\set q 'DELETE FROM users'` + '\n:q;\n').forbiddenMeta.includes(':q'));
+  const ab = String.raw`\set a 'COMM'` + '\n' + String.raw`\set b 'IT'` + '\nBEGIN; UPDATE t SET x=1; ROLLBACK; :a:b;\n';
+  assert.ok(analyzeSqlText(ab).forbiddenMeta.includes(':a'));
+  assert.ok(analyzeSqlText(String.raw`\set x '\\! id'` + '\n:x\n').forbiddenMeta.includes(':x'));
+  assert.ok(analyzeSqlText('SELECT :1;').forbiddenMeta.includes(':1'));
+});
+
+test('analyze: quoted variables, casts and existence tests stay clean (C2)', () => {
+  const clean = [
+    "SELECT :'id';", 'SELECT :"col" FROM t;', 'SELECT x::int FROM t;', "SELECT '1'::int;",
+    String.raw`\if :{?a}` + '\n' + String.raw`\endif` + '\nSELECT 1;', 'SELECT :{?a};',
+    String.raw`\set a 'x'` + '\n' + String.raw`\echo :a` + '\nSELECT 1;',
+  ];
+  for (const t of clean) assert.deepEqual(analyzeSqlText(t).forbiddenMeta, [], t);
+});
+
+test('analyze: writes outside a transaction are autocommitted (I1)', () => {
+  assert.equal(analyzeSqlText('DELETE FROM users; ROLLBACK;').writesOutsideTx, true);
+  assert.equal(analyzeSqlText('WITH d AS (DELETE FROM users RETURNING 1) SELECT 1; ROLLBACK;').writesOutsideTx, true);
+  assert.equal(analyzeSqlText('BEGIN; DELETE FROM users; ROLLBACK;').writesOutsideTx, false);
+  assert.equal(analyzeSqlText('START TRANSACTION; DELETE FROM a; ROLLBACK; DELETE FROM b;').writesOutsideTx, true);
+  assert.equal(analyzeSqlText('SELECT 1; ROLLBACK;').writesOutsideTx, false);
+});
+
+test('analyze: COPY and other write words (I2)', () => {
+  assert.deepEqual(analyzeSqlText('COPY t FROM STDIN;\n1\tx\n').writes, ['COPY']);
+  for (const word of ['REFRESH', 'VACUUM', 'REINDEX', 'CLUSTER', 'LOCK', 'COMMENT']) {
+    assert.ok(analyzeSqlText(`${word} x;`).writes.includes(word), word);
+  }
+});
+
+test('inspect: UNC path after realpath is rejected (M1)', (t) => {
+  const f = w('m1.sql', 'SELECT 1;\n');
+  t.mock.method(fs, 'realpathSync', () => String.raw`\\srv\share\m1.sql`);
+  const r = inspectSqlFile(f);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /UNC/);
 });
