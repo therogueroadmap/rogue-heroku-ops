@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-05
+
+### Added
+
+- `pg_psql` accepts `file` (a `.sql` script) under mandatory per-run approval: the guard always answers `ask`, and the prompt shows the path, app, sha256 and the write statements found.
+
+### Security
+
+- `file` must be an absolute path to an existing regular `.sql` file, resolved with `realpath`, not a credential path, up to 256 KB and valid UTF-8.
+- `file` combined with `command` or `credential` is denied.
+- Only a short allowlist of `psql` metacommands is accepted (`\set`, `\unset`, `\echo`, `\qecho`, `\timing`, `\pset`, `\x`, `\if`, `\elif`, `\else`, `\endif`); others such as `\!`, `\i`, `\o`, `\w` and `\copy` are denied.
+- A script that contains `COMMIT`, or writes without ending in `ROLLBACK`, gets a prominent warning in the prompt.
+- With `n1Mode: deny` every `pg_psql` call with `file` is denied, whatever the script contains: the person runs it.
+- The audit records the path, sha256 and write flags, never the script content.
+
+### Changed
+
+- The denial message for `credential` now states that it is forbidden in every `pg_psql` call.
+
 ## [0.2.1] - 2026-11-25
 
 ### Fixed

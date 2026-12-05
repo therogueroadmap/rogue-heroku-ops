@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const { redactSql } = require('./sql.js');
 const { MCP_PREFIX } = require('./policy.js');
+const { inspectSqlFile } = require('./sqlfile.js');
 
 const MAX_VALUE = 200;
 const SECRET_KEY_RE = /token|key|password|secret|url/i;
@@ -68,6 +69,21 @@ function summarizeInput(toolName, toolInput) {
     return redactShellCommand(typeof input.command === 'string' ? input.command : '');
   }
   if (toolName === PSQL_MCP_TOOL) {
+    if (typeof input.file === 'string') {
+      // Path, hash and flags only: the file content is never logged.
+      const out = {
+        app: typeof input.app === 'string' ? input.app.slice(0, MAX_VALUE) : undefined,
+        file: input.file.slice(0, MAX_VALUE),
+      };
+      const r = inspectSqlFile(input.file);
+      if (r.ok) {
+        out.sha256_12 = r.sha12;
+        out.writes = r.analysis.writes;
+        out.commits = r.analysis.commits;
+        out.endsInRollback = r.analysis.endsInRollback;
+      }
+      return out;
+    }
     return redactSql(typeof input.command === 'string' ? input.command : '');
   }
   const out = {};

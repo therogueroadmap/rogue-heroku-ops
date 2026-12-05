@@ -271,3 +271,31 @@ test('audit.js: Read/Grep from the main session -> no audit line; plugin agent a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('audit: pg_psql with file records path, sha256_12 and flags, never content', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-file-'));
+  const f = path.join(dir, 'q.sql');
+  fs.writeFileSync(f, "SELECT 'secret-literal'; COMMIT;");
+  try {
+    const e = buildAuditEntry({ tool_name: T + 'pg_psql', tool_input: { app: 'my-app', file: f } }, NOW);
+    assert.equal(e.input.app, 'my-app');
+    assert.equal(e.input.file, f);
+    assert.match(e.input.sha256_12, /^[0-9a-f]{12}$/);
+    assert.equal(e.input.commits, true);
+    assert.ok(!JSON.stringify(e.input).includes('secret-literal'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audit: pg_psql with unreadable file -> only app and file', () => {
+  const f = path.join(os.tmpdir(), 'audit-no-such-file.sql');
+  const e = buildAuditEntry({ tool_name: T + 'pg_psql', tool_input: { app: 'my-app', file: f } }, NOW);
+  assert.deepEqual(e.input, { app: 'my-app', file: f });
+});
+
+test('audit: pg_psql with command still redacts SQL literals', () => {
+  const e = buildAuditEntry({ tool_name: T + 'pg_psql', tool_input: { app: 'a', command: "SELECT * FROM u WHERE e = 'a@b.c'" } }, NOW);
+  assert.equal(typeof e.input, 'string');
+  assert.ok(!e.input.includes('a@b.c'));
+});
