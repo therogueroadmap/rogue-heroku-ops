@@ -115,7 +115,11 @@ function scan(text) {
 
 // Only these forms open a transaction; any other BEGIN/START is treated as autocommit (fail closed).
 // Isolation levels are listed explicitly (instead of [A-Z ]+) so the repetition cannot backtrack exponentially.
-const TX_OPEN = /^(BEGIN(\s+(WORK|TRANSACTION))?|START\s+TRANSACTION)(\s+(ISOLATION\s+LEVEL\s+(SERIALIZABLE|REPEATABLE\s+READ|READ\s+COMMITTED|READ\s+UNCOMMITTED)|READ\s+(ONLY|WRITE)|(NOT\s+)?DEFERRABLE)\s*,?)*$/i;
+// Modes are separated by a comma or whitespace; a comma must be followed by a mode (a trailing comma is a PostgreSQL syntax error).
+const TX_MODE = String.raw`(ISOLATION\s+LEVEL\s+(SERIALIZABLE|REPEATABLE\s+READ|READ\s+COMMITTED|READ\s+UNCOMMITTED)|READ\s+(ONLY|WRITE)|(NOT\s+)?DEFERRABLE)`;
+const TX_OPEN = new RegExp(
+  String.raw`^(BEGIN(\s+(WORK|TRANSACTION))?|START\s+TRANSACTION)(\s+` + TX_MODE +
+  String.raw`(\s*,\s*` + TX_MODE + String.raw`|\s+` + TX_MODE + String.raw`)*)?$`, 'i');
 
 function analyzeSqlText(text) {
   const { sql, forbidden, conditional } = scan(String(text));

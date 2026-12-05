@@ -221,6 +221,11 @@ test('analyze: a malformed BEGIN does not open a transaction (N2)', () => {
     'BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE', 'START  TRANSACTION\n  READ ONLY  NOT DEFERRABLE']) {
     assert.equal(analyzeSqlText(`${b}; DELETE FROM users; ROLLBACK;`).writesOutsideTx, false, b);
   }
+  // A trailing comma is a PostgreSQL syntax error, so BEGIN does nothing and the write autocommits (N2b).
+  for (const b of ['BEGIN READ ONLY,', 'BEGIN READ ONLY ,', 'BEGIN READ ONLY , ']) {
+    assert.equal(analyzeSqlText(`${b}; DELETE FROM users; ROLLBACK;`).writesOutsideTx, true, b);
+  }
+  assert.equal(analyzeSqlText('BEGIN ISOLATION LEVEL SERIALIZABLE,READ ONLY; DELETE FROM users; ROLLBACK;').writesOutsideTx, false);
   // Must not backtrack exponentially (a [A-Z ]+ isolation level would hang here).
   const slow = 'BEGIN' + ' ISOLATION LEVEL READ ONLY'.repeat(40) + ' 1; DELETE FROM users; ROLLBACK;';
   assert.equal(analyzeSqlText(slow).writesOutsideTx, true);
