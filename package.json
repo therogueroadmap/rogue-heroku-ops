@@ -9,7 +9,7 @@
     "test": "node --test \"hooks/test/*.test.js\" \"mcp-gaps/test/*.test.js\" \"lib/test/*.test.js\" \"scripts/test/*.test.js\""
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "zod": "4.6.7"
   }
 }
